@@ -439,7 +439,21 @@ def valor_punto(simbolo) -> float | None:
     return None
 
 
-TAG_SALIDA = re.compile(r"^\s*\[Salida (\d{1,2}:\d{2})\]\s*")
+def parse_hora(v) -> tuple[str | None, bool]:
+    """Acepta HH:MM o HH:MM:SS (también con punto). Devuelve ('HH:MM:SS', válida)."""
+    t = str(v).strip() if v is not None and not (isinstance(v, float) and np.isnan(v)) else ""
+    if not t:
+        return None, True
+    mt = re.fullmatch(r"(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?", t)
+    if not mt:
+        return None, False
+    h, mi, se = int(mt.group(1)), int(mt.group(2)), int(mt.group(3) or 0)
+    if h > 23 or mi > 59 or se > 59:
+        return None, False
+    return f"{h:02d}:{mi:02d}:{se:02d}", True
+
+
+TAG_SALIDA = re.compile(r"^\s*\[Salida (\d{1,2}:\d{2}(?::\d{2})?)\]\s*")
 TAG_FUT = re.compile(r"^\s*\[(Futuro|Long|Short)\]\s*", re.IGNORECASE)
 TAG_CHART = re.compile(r"^\s*\[Chart ([^\]\s]+)\]\s*")
 
@@ -458,7 +472,7 @@ def _txt(v) -> str:
 
 def separar_notas(notas) -> tuple[str | None, bool, str | None, str | None]:
     """La hora de salida, la marca de futuro y el chart se guardan al principio de las notas como
-    "[Salida HH:MM] [Futuro] [Chart ruta.webp] texto…" (así no hace falta cambiar la base de datos).
+    "[Salida HH:MM:SS] [Futuro] [Chart ruta.webp] texto…" (así no hace falta cambiar la base de datos).
     Devuelve (hora_salida, es_futuro, chart, notas_sin_etiquetas)."""
     txt = _txt(notas)
     hs, fut, chart = None, False, None
@@ -470,7 +484,7 @@ def separar_notas(notas) -> tuple[str | None, bool, str | None, str | None]:
             continue
         mt = TAG_SALIDA.match(txt)
         if mt:
-            hs = mt.group(1).zfill(5)
+            hs = parse_hora(mt.group(1))[0]
             txt = txt[mt.end():]
             continue
         mt = TAG_FUT.match(txt)
@@ -498,9 +512,11 @@ def unir_notas(hora_salida, tipo, notas, chart=None) -> str | None:
 
 
 def _minutos(h) -> float:
+    """'HH:MM' o 'HH:MM:SS' -> minutos (con decimales si hay segundos)."""
     try:
-        hh, mm = str(h).split(":")[:2]
-        return int(hh) * 60 + int(mm)
+        partes = [int(x) for x in str(h).split(":")]
+        hh, mm, ss = (partes + [0, 0])[:3]
+        return hh * 60 + mm + ss / 60
     except Exception:
         return np.nan
 
@@ -508,8 +524,14 @@ def _minutos(h) -> float:
 def fmt_duracion(mins) -> str:
     if mins is None or pd.isna(mins) or mins < 0:
         return ""
-    mins = int(mins)
-    return f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"
+    seg = int(round(mins * 60))
+    h, resto = divmod(seg, 3600)
+    m, s = divmod(resto, 60)
+    if h:
+        return f"{h} h {m:02d} min {s:02d} s"
+    if m:
+        return f"{m} min {s:02d} s"
+    return f"{s} s"
 
 
 def pnl_trade(tipo: str, simbolo, entrada: float, salida: float, cant: float, mult_guardado=None):
@@ -748,18 +770,20 @@ with tabs[1]:
 <style>
 .st-key-tipo_box {gap: 0.3rem !important;}
 .op-head {display:grid; grid-template-columns:1fr 1fr; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
-.op-head span + span {padding-left:10px; border-left:1px solid #e5e7eb;}
+.op-head span {text-align:center;}
+.op-head span + span {border-left:1px solid #e5e7eb;}
+.st-key-tipo_box [data-testid="stRadio"], .st-key-tipo_box [data-testid="stRadio"] > div {width:100% !important;}
 .st-key-tipo_box [role="radiogroup"] {display:grid !important; grid-template-columns:repeat(4, 1fr) !important;
-    gap:0 !important; width:100%;}
-.st-key-tipo_box [role="radiogroup"] > * {margin:0 !important;}
-.st-key-tipo_box [role="radiogroup"] > :nth-child(3) {padding-left:10px; border-left:1px solid #e5e7eb;}
+    gap:0 !important; width:100% !important;}
+.st-key-tipo_box [role="radiogroup"] > * {margin:0 !important; justify-content:center;}
+.st-key-tipo_box [role="radiogroup"] > :nth-child(3) {border-left:1px solid #e5e7eb;}
 </style>""", unsafe_allow_html=True)
 
     with st.form("nuevo_trade"):
         a1, a2, a2b, a3, a4 = st.columns([1.1, 1, 1, 1, 1.8])
         f_fecha = a1.date_input("Fecha", value=date.today(), format="DD/MM/YYYY")
-        f_hora = a2.time_input("Hora de entrada", value=None, step=60)
-        f_hora_sal = a2b.time_input("Hora de salida", value=None, step=60)
+        f_hora_txt = a2.text_input("Hora de entrada", placeholder="HH:MM:SS", help="Ej.: 11:02:35 (los segundos son opcionales)")
+        f_hora_sal_txt = a2b.text_input("Hora de salida", placeholder="HH:MM:SS", help="Ej.: 11:09:10 (los segundos son opcionales)")
         f_sym = a3.text_input("Símbolo", key="f_sym", placeholder="QQQ, SPY, MNQ…")
         # Un solo selector: solo puede estar marcada una opción entre Call, Put, Long y Short
         with a4.container(key="tipo_box"):
@@ -784,7 +808,11 @@ with tabs[1]:
         enviado = st.form_submit_button("💾 Guardar trade", type="primary")
 
     if enviado:
-        if not f_sym.strip():
+        f_hora, ok_h1 = parse_hora(f_hora_txt)
+        f_hora_sal, ok_h2 = parse_hora(f_hora_sal_txt)
+        if not (ok_h1 and ok_h2):
+            st.error("La hora tiene que tener el formato HH:MM:SS (por ejemplo 11:02:35) o HH:MM.")
+        elif not f_sym.strip():
             st.error("Falta el símbolo.")
         elif f_ent <= 0 or f_sal <= 0 or f_qty <= 0:
             st.error("Entrada, salida y cantidad tienen que ser mayores a 0.")
@@ -803,12 +831,12 @@ with tabs[1]:
                     error_chart = str(e)
             t = {
                 "fecha": f_fecha.strftime("%Y-%m-%d"),
-                "hora": f_hora.strftime("%H:%M") if f_hora else None,
+                "hora": f_hora,
                 "simbolo": sym, "lado": f_lado,
                 "entrada": f_ent, "salida": f_sal, "cantidad": f_qty,
                 "multiplicador": mult, "costo": f_cost,
                 "setup": f_setup.strip() or None,
-                "notas": unir_notas(f_hora_sal.strftime("%H:%M") if f_hora_sal else None, f_lado, f_notas,
+                "notas": unir_notas(f_hora_sal, f_lado, f_notas,
                                     ruta_chart),
             }
             core.add_trade(t)
@@ -819,7 +847,7 @@ with tabs[1]:
             pnl = bruto - f_cost
             dur_txt = ""
             if f_hora and f_hora_sal:
-                dur_txt = fmt_duracion((f_hora_sal.hour * 60 + f_hora_sal.minute) - (f_hora.hour * 60 + f_hora.minute))
+                dur_txt = fmt_duracion(_minutos(f_hora_sal) - _minutos(f_hora))
                 dur_txt = f" · duración {dur_txt}" if dur_txt else ""
             st.session_state.msg_ok = (f"Trade guardado: {t['simbolo']} {f_lado} — P&L neto **{money(pnl)}** "
                                        f"(comisiones {money(f_cost)}){dur_txt}")
@@ -1005,8 +1033,8 @@ with tabs[5]:
             column_config={
                 "id": st.column_config.NumberColumn("ID", disabled=True),
                 "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY", required=True),
-                "hora": st.column_config.TextColumn("Hora entrada", help="HH:MM"),
-                "hora_salida": st.column_config.TextColumn("Hora salida", help="HH:MM"),
+                "hora": st.column_config.TextColumn("Hora entrada", help="HH:MM:SS"),
+                "hora_salida": st.column_config.TextColumn("Hora salida", help="HH:MM:SS"),
                 "simbolo": st.column_config.TextColumn("Símbolo", required=True),
                 "lado": st.column_config.SelectboxColumn("Tipo", options=TIPOS, default="Call", required=True,
                                                          help="Call/Put = opciones · Long/Short = futuros"),
@@ -1023,6 +1051,12 @@ with tabs[5]:
         if st.button("💾 Guardar cambios", type="primary"):
             try:
                 guardar = edited.copy()
+                for col in ("hora", "hora_salida"):
+                    res_h = [parse_hora(v) for v in guardar[col]]
+                    if not all(ok for _, ok in res_h):
+                        raise ValueError(f"hay una {'hora de entrada' if col == 'hora' else 'hora de salida'} "
+                                         "mal escrita; usá HH:MM:SS (ej. 11:02:35)")
+                    guardar[col] = [h for h, _ in res_h]
                 malos = [str(sy) for sy, ld in zip(guardar["simbolo"], guardar["lado"])
                          if ld in FUTUROS and valor_punto(sy) is None]
                 if malos:
