@@ -768,36 +768,45 @@ with tabs[1]:
                "Valor del punto: " + ", ".join(f"{k} ${v:g}" for k, v in VALOR_PUNTO.items()) + ".")
     st.markdown("""
 <style>
-.st-key-tipo_box {gap: 0.3rem !important;}
-.op-head {display:grid; grid-template-columns:1fr 1fr; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
-.op-head span {text-align:center;}
-.op-head span + span {border-left:1px solid #e5e7eb;}
-/* Selector Opciones/Futuros: 4 celdas iguales, así cada título queda centrado sobre su par */
-[data-testid='stColumn']:has(.op-head) [data-testid='stRadio'],
-[data-testid='stColumn']:has(.op-head) [data-testid='stRadio'] > div,
-[data-testid='column']:has(.op-head) [data-testid='stRadio'],
-[data-testid='column']:has(.op-head) [data-testid='stRadio'] > div {width:100% !important;}
-[data-testid='stColumn']:has(.op-head) div:has(> label[data-baseweb='radio']),
-[data-testid='column']:has(.op-head) div:has(> label[data-baseweb='radio']) {
-    display:grid !important; grid-template-columns:repeat(4, 1fr) !important; width:100% !important; gap:0 !important;}
-[data-testid='stColumn']:has(.op-head) label[data-baseweb='radio'],
-[data-testid='column']:has(.op-head) label[data-baseweb='radio'] {margin:0 !important; justify-content:center !important;}
-[data-testid='stColumn']:has(.op-head) label[data-baseweb='radio']:nth-of-type(3),
-[data-testid='column']:has(.op-head) label[data-baseweb='radio']:nth-of-type(3) {border-left:1px solid #e5e7eb;}
+.op-title {text-align:center; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
+.op-title.sep {border-left:1px solid #e5e7eb;}
+/* Centra cada grupo de botones debajo de su título */
+.st-key-f_opc, .st-key-f_fut {display:flex !important; justify-content:center !important;}
+[data-testid='stColumn']:has(> div .op-title) [data-testid='stRadio'],
+[data-testid='column']:has(> div .op-title) [data-testid='stRadio'] {width:fit-content !important; margin:0 auto !important;}
 </style>""", unsafe_allow_html=True)
 
-    with st.form("nuevo_trade"):
+    # Opciones y Futuros son dos grupos, pero solo puede quedar marcado uno de los cuatro botones:
+    # al elegir en un grupo, el otro se desmarca.
+    if "f_opc" not in st.session_state:
+        st.session_state.f_opc, st.session_state.f_fut = "Call", None
+    st.session_state.setdefault("chart_k", 0)
+
+    def _elige_opc():
+        if st.session_state.f_opc is not None:
+            st.session_state.f_fut = None
+
+    def _elige_fut():
+        if st.session_state.f_fut is not None:
+            st.session_state.f_opc = None
+
+    with st.container(border=True):
         a1, a2, a2b, a3, a4 = st.columns([1.1, 1, 1, 1, 1.8])
         f_fecha = a1.date_input("Fecha", value=date.today(), format="DD/MM/YYYY")
         f_hora_txt = a2.text_input("Hora de entrada", placeholder="HH:MM:SS", help="Ej.: 11:02:35 (los segundos son opcionales)")
         f_hora_sal_txt = a2b.text_input("Hora de salida", placeholder="HH:MM:SS", help="Ej.: 11:09:10 (los segundos son opcionales)")
         f_sym = a3.text_input("Símbolo", key="f_sym", placeholder="QQQ, SPY, MNQ…")
-        # Un solo selector: solo puede estar marcada una opción entre Call, Put, Long y Short
-        with a4.container(key="tipo_box"):
-            st.markdown('<div class="op-head"><span>Opciones</span><span>Futuros</span></div>',
-                        unsafe_allow_html=True)
-            f_lado = st.radio("Opciones / Futuros", TIPOS, horizontal=True, key="f_tipo",
-                              label_visibility="collapsed")
+        with a4:
+            o1, o2 = st.columns(2, gap="small")
+            with o1:
+                st.markdown('<div class="op-title">Opciones</div>', unsafe_allow_html=True)
+                st.radio("Opciones", OPCIONES, horizontal=True, key="f_opc", on_change=_elige_opc,
+                         label_visibility="collapsed")
+            with o2:
+                st.markdown('<div class="op-title sep">Futuros</div>', unsafe_allow_html=True)
+                st.radio("Futuros", FUTUROS, index=None, horizontal=True, key="f_fut", on_change=_elige_fut,
+                         label_visibility="collapsed")
+        f_lado = st.session_state.f_opc or st.session_state.f_fut or "Call"
 
         b1, b2, b3 = st.columns(3)
         f_ent = b1.number_input("Precio de entrada", min_value=0.0, value=0.0, step=0.25, format="%.4f")
@@ -808,11 +817,11 @@ with tabs[1]:
         f_setup = c1.text_input("Setup / estrategia (opcional)")
         f_notas = c2.text_input("Notas (opcional)")
         f_chart = st.file_uploader("📷 Chart del trade (opcional)", type=["png", "jpg", "jpeg", "webp"],
-                                   disabled=not CHARTS_OK,
+                                   disabled=not CHARTS_OK, key=f"f_chart_{st.session_state.chart_k}",
                                    help="Arrastrá la captura acá o tocá para elegirla. Se comprime sola antes de guardarse.")
         if not CHARTS_OK:
             st.caption(AVISO_CHARTS)
-        enviado = st.form_submit_button("💾 Guardar trade", type="primary")
+        enviado = st.button("💾 Guardar trade", type="primary", key="btn_guardar")
 
     if enviado:
         f_hora, ok_h1 = parse_hora(f_hora_txt)
@@ -847,6 +856,7 @@ with tabs[1]:
                                     ruta_chart),
             }
             core.add_trade(t)
+            st.session_state.chart_k += 1  # vacía el campo del chart para el próximo trade
             st.session_state.msg_chart = ruta_chart
             if error_chart:
                 st.session_state.msg_err = (f"El trade se guardó, pero el chart no se pudo subir ({error_chart}). "
