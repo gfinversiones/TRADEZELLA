@@ -346,13 +346,30 @@ if APP_PASSWORD and not st.session_state.get("auth_ok"):
     st.stop()
 
 MULT_OPC = 100.0  # cada contrato de opciones = 100 acciones
-COMISION_CONTRATO = 0.65  # USD por contrato, se cobra al comprar y al vender
+COMISION_CONTRATO = 0.65  # USD por contrato de opciones, se cobra al comprar y al vender
+COMISION_FUTURO = 0.65  # USD por contrato de futuros, por lado (comprar y vender). Ajustalo a tu broker.
+
+OPCIONES = ["Call", "Put"]
+FUTUROS = ["Long", "Short"]
+TIPOS = OPCIONES + FUTUROS
+
+# Valor en USD de 1 punto de cada futuro (se reconoce por el comienzo del símbolo: MNQZ6, ES1!, etc.)
+VALOR_PUNTO = {
+    "MNQ": 2.0, "NQ": 20.0, "MES": 5.0, "ES": 50.0, "MYM": 0.5, "YM": 5.0,
+    "M2K": 5.0, "RTY": 50.0, "MCL": 100.0, "CL": 1000.0, "MGC": 10.0, "GC": 100.0,
+}
+
+
+def valor_punto(simbolo) -> float | None:
+    s = re.sub(r"[^A-Z0-9]", "", str(simbolo or "").upper())
+    for raiz in sorted(VALOR_PUNTO, key=len, reverse=True):  # MNQ antes que NQ, MES antes que ES
+        if s.startswith(raiz):
+            return VALOR_PUNTO[raiz]
+    return None
 
 
 TAG_SALIDA = re.compile(r"^\s*\[Salida (\d{1,2}:\d{2})\]\s*")
-
-
-TAG_DIR = re.compile(r"^\s*\[(Long|Short)\]\s*", re.IGNORECASE)
+TAG_FUT = re.compile(r"^\s*\[(Futuro|Long|Short)\]\s*", re.IGNORECASE)
 
 
 def _txt(v) -> str:
@@ -367,34 +384,34 @@ def _txt(v) -> str:
     return str(v).strip()
 
 
-def separar_notas(notas) -> tuple[str | None, str, str | None]:
-    """La hora de salida y la dirección se guardan al principio de las notas como
-    "[Salida HH:MM] [Short] texto…" (así no hace falta cambiar la base de datos).
-    Devuelve (hora_salida, direccion, notas_sin_etiquetas). Sin etiqueta = Long."""
+def separar_notas(notas) -> tuple[str | None, bool, str | None]:
+    """La hora de salida y la marca de futuro se guardan al principio de las notas como
+    "[Salida HH:MM] [Futuro] texto…" (así no hace falta cambiar la base de datos).
+    Devuelve (hora_salida, es_futuro, notas_sin_etiquetas)."""
     txt = _txt(notas)
-    hs, direccion = None, "Long"
+    hs, fut = None, False
     while True:
         mt = TAG_SALIDA.match(txt)
         if mt:
             hs = mt.group(1).zfill(5)
             txt = txt[mt.end():]
             continue
-        mt = TAG_DIR.match(txt)
+        mt = TAG_FUT.match(txt)
         if mt:
-            direccion = mt.group(1).capitalize()
+            fut = fut or mt.group(1).lower() == "futuro"  # [Long]/[Short] de la versión anterior se descartan
             txt = txt[mt.end():]
             continue
         break
-    return hs, direccion, txt.strip() or None
+    return hs, fut, txt.strip() or None
 
 
-def unir_notas(hora_salida, direccion, notas) -> str | None:
+def unir_notas(hora_salida, tipo, notas) -> str | None:
     partes = []
     hs = _txt(hora_salida)
     if hs:
         partes.append(f"[Salida {hs}]")
-    if _txt(direccion).lower() == "short":
-        partes.append("[Short]")
+    if _txt(tipo) in FUTUROS:
+        partes.append("[Futuro]")
     nt = _txt(notas)
     if nt:
         partes.append(nt)
@@ -416,26 +433,44 @@ def fmt_duracion(mins) -> str:
     return f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"
 
 
+def pnl_trade(tipo: str, simbolo, entrada: float, salida: float, cant: float, mult_guardado=None):
+    """Devuelve (pnl_bruto, comisiones, multiplicador).
+    Opciones (Call/Put): (salida - entrada) * 100 * contratos − 0,65 × 2 × contratos.
+    Futuros Long:  (salida - entrada) * valor del punto * contratos − comisiones.
+    Futuros Short: (entrada - salida) * valor del punto * contratos − comisiones."""
+    if tipo in FUTUROS:
+        mult = valor_punto(simbolo) or float(mult_guardado or 0) or 1.0
+        signo = -1.0 if tipo == "Short" else 1.0
+        return (salida - entrada) * mult * cant * signo, COMISION_FUTURO * 2 * cant, mult
+    return (salida - entrada) * MULT_OPC * cant, COMISION_CONTRATO * 2 * cant, MULT_OPC
+
+
 def aplicar_formula(d: pd.DataFrame) -> pd.DataFrame:
-    """Opciones:
-    Long  (comprás la opción): P&L = (salida - entrada) * 100 * contratos - comisiones
-    Short (vendés la opción):  P&L = (entrada - salida) * 100 * contratos - comisiones
-    Comisiones = 0,65 * 2 * contratos (se calculan solas)."""
     if not len(d):
         return d
     d = d.copy()
-    d["lado"] = d["lado"].replace({"Long": "Call", "Short": "Put"})
     sep = d["notas"].map(separar_notas)
     d["hora_salida"] = sep.map(lambda x: x[0])
-    d["direccion"] = sep.map(lambda x: x[1])
+    es_fut = sep.map(lambda x: x[1]).astype(bool)
     d["notas_txt"] = sep.map(lambda x: x[2])
-    signo = np.where(d["direccion"] == "Short", -1.0, 1.0)
+    # Trades viejos sin la marca [Futuro]: Long/Short eran opciones (Call/Put)
+    d.loc[~es_fut, "lado"] = d.loc[~es_fut, "lado"].replace({"Long": "Call", "Short": "Put"})
+    d["instrumento"] = np.where(es_fut, "Futuros", "Opciones")
+    d.loc[es_fut & ~d["lado"].isin(FUTUROS), "lado"] = "Long"
+
+    ent = pd.to_numeric(d["entrada"], errors="coerce")
+    sal = pd.to_numeric(d["salida"], errors="coerce")
     cant = pd.to_numeric(d["cantidad"], errors="coerce").fillna(1)
-    bruto = (pd.to_numeric(d["salida"], errors="coerce") - pd.to_numeric(d["entrada"], errors="coerce")) * MULT_OPC * cant * signo
+    mult_g = d["multiplicador"] if "multiplicador" in d.columns else pd.Series(None, index=d.index)
+    res = [pnl_trade(l, s, e, x, c, mg)
+           for l, s, e, x, c, mg in zip(d["lado"], d["simbolo"], ent, sal, cant, mult_g)]
+    bruto = pd.Series([r[0] for r in res], index=d.index, dtype=float)
     for col in ("pnl_bruto", "pnl"):
         if col in d.columns:
             d[col] = bruto
-    d["costo"] = COMISION_CONTRATO * 2 * cant
+    d["costo"] = [r[1] for r in res]
+    if "multiplicador" in d.columns:
+        d["multiplicador"] = [r[2] for r in res]
     d["pnl_neto"] = bruto - d["costo"]
     dur = d["hora_salida"].map(_minutos) - d["hora"].map(_minutos)
     d["duracion_min"] = dur.where(dur >= 0)
@@ -470,12 +505,12 @@ with st.sidebar:
         dmin, dmax = df_all["dt"].min().date(), df_all["dt"].max().date()
         rango = st.date_input("Rango de fechas", value=(dmin, dmax), format="DD/MM/YYYY")
         simbolos = st.multiselect("Símbolos", sorted(df_all["simbolo"].unique()))
-        lados = st.multiselect("Tipo", ["Call", "Put"])
-        direcciones = st.multiselect("Dirección", ["Long", "Short"])
+        instrumentos = st.multiselect("Instrumento", ["Opciones", "Futuros"])
+        lados = st.multiselect("Tipo", TIPOS)
         setups_disp = sorted(df_all["setup"].dropna().astype(str).unique())
         setups = st.multiselect("Setup", setups_disp) if setups_disp else []
     else:
-        rango, simbolos, lados, direcciones, setups = (), [], [], [], []
+        rango, simbolos, instrumentos, lados, setups = (), [], [], [], []
         st.caption("Todavía no hay trades cargados.")
 
     st.divider()
@@ -496,10 +531,10 @@ if len(df):
         df = df[df["dt"].dt.date >= rango[0]]
     if simbolos:
         df = df[df["simbolo"].isin(simbolos)]
+    if instrumentos:
+        df = df[df["instrumento"].isin(instrumentos)]
     if lados:
         df = df[df["lado"].isin(lados)]
-    if direcciones:
-        df = df[df["direccion"].isin(direcciones)]
     if setups:
         df = df[df["setup"].isin(setups)]
     df = df.reset_index(drop=True)
@@ -607,9 +642,8 @@ Si es positiva, el sistema tiene ventaja. Los trades en break-even cuentan en el
         with l:
             st.markdown('<div class="panel-title">Últimos trades</div>', unsafe_allow_html=True)
             ult = df.sort_values(["dt", "hora", "id"], ascending=False).head(12)
-            ult = ult[["fecha", "simbolo", "lado", "direccion", "pnl_neto"]].rename(
-                columns={"fecha": "Fecha", "simbolo": "Símbolo", "lado": "Tipo", "direccion": "Dir.",
-                         "pnl_neto": "P&L neto"})
+            ult = ult[["fecha", "simbolo", "lado", "pnl_neto"]].rename(
+                columns={"fecha": "Fecha", "simbolo": "Símbolo", "lado": "Tipo", "pnl_neto": "P&L neto"})
             st.dataframe(ult.style.map(color_pnl, subset=["P&L neto"]).format({"P&L neto": "${:,.2f}"}),
                          hide_index=True, height=440)
         with r:
@@ -625,18 +659,32 @@ with tabs[1]:
 
     if "f_sym" not in st.session_state:
         st.session_state.f_sym = ""
-    st.caption("P&L = (precio de salida × 100 − precio de entrada × 100) × contratos − comisiones "
-               "(USD 0,65 por contrato al comprar + USD 0,65 al vender, se calculan solas). "
-               "En **Short** (vendiste la opción) se invierte: ganás si la salida es más baja que la entrada.")
+    st.caption("**Opciones (Call/Put):** P&L = (salida − entrada) × 100 × contratos − comisiones "
+               "(USD 0,65 por contrato al comprar + USD 0,65 al vender). "
+               "**Futuros:** Long = (salida − entrada) × valor del punto × contratos − comisiones; "
+               "Short = (entrada − salida) × valor del punto × contratos − comisiones. "
+               "Valor del punto: " + ", ".join(f"{k} ${v:g}" for k, v in VALOR_PUNTO.items()) + ".")
+    st.markdown("""
+<style>
+.st-key-tipo_box {gap: 0.3rem !important;}
+.op-head {display:grid; grid-template-columns:1fr 1fr; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
+.op-head span + span {padding-left:10px; border-left:1px solid #e5e7eb;}
+.st-key-f_tipo [role="radiogroup"] {display:grid !important; grid-template-columns:repeat(4, 1fr); gap:0 !important;}
+.st-key-f_tipo [role="radiogroup"] label:nth-child(3) {padding-left:10px; border-left:1px solid #e5e7eb;}
+</style>""", unsafe_allow_html=True)
 
     with st.form("nuevo_trade"):
-        a1, a2, a2b, a3, a4, a5 = st.columns([1.1, 1, 1, 1, 0.9, 0.9])
+        a1, a2, a2b, a3, a4 = st.columns([1.1, 1, 1, 1, 1.8])
         f_fecha = a1.date_input("Fecha", value=date.today(), format="DD/MM/YYYY")
         f_hora = a2.time_input("Hora de entrada", value=None, step=60)
         f_hora_sal = a2b.time_input("Hora de salida", value=None, step=60)
-        f_sym = a3.text_input("Símbolo", key="f_sym", placeholder="QQQ, SPY, AAPL…")
-        f_lado = a4.radio("Tipo", ["Call", "Put"], horizontal=True)
-        f_dir = a5.radio("Dirección", ["Long", "Short"], horizontal=True)
+        f_sym = a3.text_input("Símbolo", key="f_sym", placeholder="QQQ, SPY, MNQ…")
+        # Un solo selector: solo puede estar marcada una opción entre Call, Put, Long y Short
+        with a4.container(key="tipo_box"):
+            st.markdown('<div class="op-head"><span>Opciones</span><span>Futuros</span></div>',
+                        unsafe_allow_html=True)
+            f_lado = st.radio("Opciones / Futuros", TIPOS, horizontal=True, key="f_tipo",
+                              label_visibility="collapsed")
 
         b1, b2, b3 = st.columns(3)
         f_ent = b1.number_input("Precio de entrada", min_value=0.0, value=0.0, step=0.25, format="%.4f")
@@ -653,25 +701,28 @@ with tabs[1]:
             st.error("Falta el símbolo.")
         elif f_ent <= 0 or f_sal <= 0 or f_qty <= 0:
             st.error("Entrada, salida y cantidad tienen que ser mayores a 0.")
+        elif f_lado in FUTUROS and valor_punto(f_sym) is None:
+            st.error(f"No conozco el valor del punto de {f_sym.strip().upper()}. Futuros reconocidos: "
+                     f"{', '.join(VALOR_PUNTO)}. Para agregar otro, sumalo a VALOR_PUNTO en app.py.")
         else:
-            f_cost = COMISION_CONTRATO * 2 * f_qty
+            sym = f_sym.strip().upper()
+            bruto, f_cost, mult = pnl_trade(f_lado, sym, f_ent, f_sal, f_qty)
             t = {
                 "fecha": f_fecha.strftime("%Y-%m-%d"),
                 "hora": f_hora.strftime("%H:%M") if f_hora else None,
-                "simbolo": f_sym.strip().upper(), "lado": f_lado,
+                "simbolo": sym, "lado": f_lado,
                 "entrada": f_ent, "salida": f_sal, "cantidad": f_qty,
-                "multiplicador": MULT_OPC, "costo": f_cost,
+                "multiplicador": mult, "costo": f_cost,
                 "setup": f_setup.strip() or None,
-                "notas": unir_notas(f_hora_sal.strftime("%H:%M") if f_hora_sal else None, f_dir, f_notas),
+                "notas": unir_notas(f_hora_sal.strftime("%H:%M") if f_hora_sal else None, f_lado, f_notas),
             }
             core.add_trade(t)
-            signo = -1 if f_dir == "Short" else 1
-            pnl = (f_sal - f_ent) * MULT_OPC * f_qty * signo - f_cost
+            pnl = bruto - f_cost
             dur_txt = ""
             if f_hora and f_hora_sal:
                 dur_txt = fmt_duracion((f_hora_sal.hour * 60 + f_hora_sal.minute) - (f_hora.hour * 60 + f_hora.minute))
                 dur_txt = f" · duración {dur_txt}" if dur_txt else ""
-            st.session_state.msg_ok = (f"Trade guardado: {t['simbolo']} {f_lado} {f_dir} — P&L neto **{money(pnl)}** "
+            st.session_state.msg_ok = (f"Trade guardado: {t['simbolo']} {f_lado} — P&L neto **{money(pnl)}** "
                                        f"(comisiones {money(f_cost)}){dur_txt}")
             st.rerun()
 
@@ -681,7 +732,7 @@ with tabs[1]:
     st.divider()
     st.subheader("Importar desde CSV o Excel")
     st.caption("Columnas: **fecha, simbolo, entrada, salida, cantidad** (obligatorias) y opcionales "
-               "**hora, lado (Call/Put), setup, notas**. Las comisiones se calculan solas. También acepta nombres en inglés "
+               "**hora, lado (Call/Put), setup, notas**. Para futuros escribí **[Futuro]** al principio de las notas y lado Long/Short. Las comisiones se calculan solas. También acepta nombres en inglés "
                "(date, symbol, side, entry, exit, qty, fees…).")
     st.download_button("📄 Descargar plantilla CSV", core.template_csv(), "plantilla_trades.csv", "text/csv")
     up = st.file_uploader("Archivo", type=["csv", "xlsx", "xls"])
@@ -722,13 +773,13 @@ with tabs[2]:
         k[3].markdown(kpi("Comisiones", money(md["costos"])), unsafe_allow_html=True)
         cc1, cc2 = st.columns([1.3, 1])
         with cc1:
-            cols = ["hora", "hora_salida", "duracion", "simbolo", "lado", "direccion", "entrada", "salida", "cantidad", "costo",
+            cols = ["hora", "hora_salida", "duracion", "simbolo", "instrumento", "lado", "entrada", "salida", "cantidad", "costo",
                     "pnl_neto", "setup", "notas_txt"]
             st.dataframe(dd[cols].style.map(color_pnl, subset=["pnl_neto"])
                          .format({"pnl_neto": "${:,.2f}", "costo": "${:,.2f}", "entrada": "{:,.2f}", "salida": "{:,.2f}"}),
                          hide_index=True,
                          column_config={"hora": "Entrada (hora)", "hora_salida": "Salida (hora)", "duracion": "Duración",
-                                        "simbolo": "Símbolo", "lado": "Tipo", "direccion": "Dirección",
+                                        "simbolo": "Símbolo", "lado": "Tipo", "instrumento": "Instrumento",
                                         "entrada": "Entrada",
                                         "salida": "Salida", "cantidad": "Contratos", "costo": "Comisiones",
                                         "pnl_neto": "P&L neto", "setup": "Setup", "notas_txt": "Notas"})
@@ -777,8 +828,8 @@ with tabs[4]:
         st.info("Cargá trades para ver los reportes.")
     else:
         opciones = {"Día de la semana": ("dia_semana", "día"), "Símbolo": ("simbolo", "símbolo"),
-                    "Setup": ("setup", "setup"), "Hora": ("hora_bloque", "hora"), "Tipo (Call/Put)": ("lado", "tipo"),
-                    "Dirección (Long/Short)": ("direccion", "dirección"),
+                    "Setup": ("setup", "setup"), "Hora": ("hora_bloque", "hora"), "Tipo (Call/Put/Long/Short)": ("lado", "tipo"),
+                    "Instrumento (Opciones/Futuros)": ("instrumento", "instrumento"),
                     "Mes": ("mes", "mes")}
         sel = st.radio("Agrupar por", list(opciones), horizontal=True)
         key, titulo = opciones[sel]
@@ -837,7 +888,6 @@ with tabs[5]:
         # La hora de salida va en su propia columna (por dentro se guarda en las notas)
         edit["notas"] = df["notas_txt"].values
         edit.insert(list(edit.columns).index("hora") + 1, "hora_salida", df["hora_salida"].values)
-        edit.insert(list(edit.columns).index("lado") + 1, "direccion", df["direccion"].values)
         edited = st.data_editor(
             edit, num_rows="dynamic", hide_index=True, key="editor",
             column_config={
@@ -846,13 +896,12 @@ with tabs[5]:
                 "hora": st.column_config.TextColumn("Hora entrada", help="HH:MM"),
                 "hora_salida": st.column_config.TextColumn("Hora salida", help="HH:MM"),
                 "simbolo": st.column_config.TextColumn("Símbolo", required=True),
-                "lado": st.column_config.SelectboxColumn("Tipo", options=["Call", "Put"], required=True),
-                "direccion": st.column_config.SelectboxColumn("Dirección", options=["Long", "Short"],
-                                                              default="Long", required=True),
+                "lado": st.column_config.SelectboxColumn("Tipo", options=TIPOS, default="Call", required=True,
+                                                         help="Call/Put = opciones · Long/Short = futuros"),
                 "entrada": st.column_config.NumberColumn("Entrada", format="%.2f", required=True),
                 "salida": st.column_config.NumberColumn("Salida", format="%.2f", required=True),
                 "cantidad": st.column_config.NumberColumn("Contratos", required=True),
-                "multiplicador": None,  # siempre 100 (opciones)
+                "multiplicador": None,  # 100 en opciones; en futuros, el valor del punto
                 "costo": st.column_config.NumberColumn("Comisiones", format="$%.2f", disabled=True),
                 "setup": st.column_config.TextColumn("Setup"),
                 "notas": st.column_config.TextColumn("Notas", width="large"),
@@ -862,9 +911,20 @@ with tabs[5]:
         if st.button("💾 Guardar cambios", type="primary"):
             try:
                 guardar = edited.copy()
-                guardar["notas"] = [unir_notas(hs, dr, nt) for hs, dr, nt in
-                                    zip(guardar["hora_salida"], guardar["direccion"], guardar["notas"])]
-                guardar = guardar.drop(columns=["pnl_neto", "hora_salida", "direccion"])
+                malos = [str(sy) for sy, ld in zip(guardar["simbolo"], guardar["lado"])
+                         if ld in FUTUROS and valor_punto(sy) is None]
+                if malos:
+                    raise ValueError(f"no conozco el valor del punto de {', '.join(sorted(set(malos)))} "
+                                     f"(futuros reconocidos: {', '.join(VALOR_PUNTO)})")
+                guardar["notas"] = [unir_notas(hs, ld, nt) for hs, ld, nt in
+                                    zip(guardar["hora_salida"], guardar["lado"], guardar["notas"])]
+                num = {c: pd.to_numeric(guardar[c], errors="coerce").fillna(0) for c in ("entrada", "salida", "cantidad")}
+                calc = [pnl_trade(ld, sy, e, x, c)
+                        for ld, sy, e, x, c in zip(guardar["lado"], guardar["simbolo"], num["entrada"],
+                                                   num["salida"], num["cantidad"])]
+                guardar["costo"] = [r[1] for r in calc]
+                guardar["multiplicador"] = [r[2] for r in calc]
+                guardar = guardar.drop(columns=["pnl_neto", "hora_salida"])
                 n_upd, n_new, n_del = core.save_edits(df["id"].tolist(), guardar)
                 st.success(f"Listo: {n_upd} actualizados, {n_new} nuevos, {n_del} borrados.")
                 st.rerun()
