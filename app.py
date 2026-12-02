@@ -7,8 +7,10 @@ from __future__ import annotations
 import calendar
 import hmac
 import io
+import json
 import os
 import re
+import time
 import uuid
 from datetime import date, datetime
 from math import pi
@@ -413,6 +415,37 @@ def mostrar_chart(ruta) -> None:
         st.caption(f"No pude cargar el chart: {e}")
 
 
+BITACORA_RUTA = "bitacora/entradas.json"
+CATEGORIAS_BIT = ["💡 Enseñanza", "💭 Pensamiento", "⚠️ Error", "📏 Regla", "😤 Emoción", "🗺️ Plan", "📝 Otro"]
+ANIMOS_BIT = ["", "😀 Muy bien", "🙂 Bien", "😐 Normal", "😕 Mal", "😣 Muy mal"]
+
+
+def bitacora_cargar(forzar: bool = False) -> list[dict]:
+    """Las notas de la bitácora se guardan como un archivo JSON en Supabase Storage."""
+    if not forzar and "bitacora" in st.session_state:
+        return st.session_state.bitacora
+    r = requests.get(f"{SB_URL}/storage/v1/object/{SB_BUCKET}/{BITACORA_RUTA}", params={"t": int(time.time())},
+                     headers=_sb_headers({"Cache-Control": "no-cache"}), timeout=20)
+    if r.status_code == 404 or (r.status_code == 400 and "not found" in r.text.lower()):
+        datos = []
+    else:
+        if r.status_code >= 300:
+            raise RuntimeError(f"Supabase respondió {r.status_code}: {r.text[:200]}")
+        datos = r.json()
+    st.session_state.bitacora = datos
+    return datos
+
+
+def bitacora_guardar(entradas: list[dict]) -> None:
+    r = requests.post(f"{SB_URL}/storage/v1/object/{SB_BUCKET}/{BITACORA_RUTA}",
+                      data=json.dumps(entradas, ensure_ascii=False).encode("utf-8"),
+                      headers=_sb_headers({"Content-Type": "application/json", "x-upsert": "true",
+                                           "cache-control": "max-age=0"}), timeout=20)
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase respondió {r.status_code}: {r.text[:200]}")
+    st.session_state.bitacora = entradas
+
+
 AVISO_CHARTS = ("Para guardar charts falta configurar Supabase Storage en *Settings → Secrets* "
                 "(sección `[supabase]`, clave `key`).")
 
@@ -648,8 +681,8 @@ if "cal_ym" not in st.session_state:
 m = core.compute_metrics(df, capital)
 hay_datos = m["total_trades"] > 0
 
-tabs = st.tabs(["📊 Dashboard", "➕ Cargar trades", "📅 Calendario", "📈 Curva de equity",
-                "📑 Reportes", "📋 Trades", "⬇️ Exportar"])
+tabs = st.tabs(["📊 Dashboard", "➕ Cargar trades", "📋 Trades", "📓 Bitácora", "📅 Calendario",
+                "📈 Curva de equity", "📑 Reportes", "⬇️ Exportar"])
 
 # ----------------------------------------------------------------------------
 # 1) DASHBOARD
@@ -900,7 +933,7 @@ with tabs[1]:
 # ----------------------------------------------------------------------------
 # 3) CALENDARIO
 # ----------------------------------------------------------------------------
-with tabs[2]:
+with tabs[4]:
     calendar_nav("cal")
     y, mo = st.session_state.cal_ym
     st.markdown(calendar_html(df, y, mo), unsafe_allow_html=True)
@@ -946,7 +979,7 @@ with tabs[2]:
 # ----------------------------------------------------------------------------
 # 4) CURVA DE EQUITY
 # ----------------------------------------------------------------------------
-with tabs[3]:
+with tabs[5]:
     if not hay_datos:
         st.info("Cargá trades para ver la curva de equity.")
     else:
@@ -980,7 +1013,7 @@ with tabs[3]:
 # ----------------------------------------------------------------------------
 # 5) REPORTES
 # ----------------------------------------------------------------------------
-with tabs[4]:
+with tabs[6]:
     if not hay_datos:
         st.info("Cargá trades para ver los reportes.")
     else:
@@ -1034,7 +1067,7 @@ with tabs[4]:
 # ----------------------------------------------------------------------------
 # 6) TRADES (editar / borrar)
 # ----------------------------------------------------------------------------
-with tabs[5]:
+with tabs[2]:
     if not hay_datos:
         st.info("No hay trades (o los filtros no dejan ninguno).")
     else:
@@ -1130,9 +1163,117 @@ with tabs[5]:
                         st.error(f"No se pudo guardar el chart: {e}")
 
 # ----------------------------------------------------------------------------
+# BITÁCORA (enseñanzas, pensamientos, errores, reglas…)
+# ----------------------------------------------------------------------------
+with tabs[3]:
+    st.subheader("📓 Bitácora")
+    st.caption("Registrá enseñanzas, pensamientos, errores, reglas y emociones. Se guarda en tu Supabase.")
+    if not CHARTS_OK:
+        st.info("Para usar la bitácora falta configurar Supabase en *Settings → Secrets* (sección `[supabase]`, clave `key`).")
+    else:
+        try:
+            notas_bit = bitacora_cargar()
+        except Exception as e:
+            notas_bit = None
+            st.error(f"No pude leer la bitácora: {e}")
+
+        if notas_bit is not None:
+            with st.form("nueva_nota", clear_on_submit=True):
+                n1, n2, n3 = st.columns([1, 1.3, 1.3])
+                nb_fecha = n1.date_input("Fecha", value=date.today(), format="DD/MM/YYYY")
+                nb_cat = n2.selectbox("Categoría", CATEGORIAS_BIT)
+                nb_animo = n3.selectbox("¿Cómo te sentías?", ANIMOS_BIT, format_func=lambda x: x or "—")
+                nb_titulo = st.text_input("Título", placeholder="Ej.: No operar después de 2 pérdidas seguidas")
+                nb_texto = st.text_area("Qué aprendiste, qué pensaste, qué vas a hacer distinto…", height=160)
+                nb_ok = st.form_submit_button("💾 Guardar en la bitácora", type="primary")
+            if nb_ok:
+                if not (nb_titulo.strip() or nb_texto.strip()):
+                    st.error("Escribí al menos un título o un texto.")
+                else:
+                    try:
+                        notas_bit = notas_bit + [{
+                            "id": uuid.uuid4().hex, "fecha": nb_fecha.isoformat(),
+                            "creado": datetime.now().isoformat(timespec="seconds"),
+                            "categoria": nb_cat, "animo": nb_animo,
+                            "titulo": nb_titulo.strip(), "texto": nb_texto.strip(),
+                        }]
+                        bitacora_guardar(notas_bit)
+                        st.session_state.msg_bit = "Nota guardada en la bitácora."
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"No se pudo guardar: {e}")
+            if st.session_state.get("msg_bit"):
+                st.success(st.session_state.pop("msg_bit"))
+
+            st.divider()
+            if not notas_bit:
+                st.info("Todavía no hay notas. Escribí la primera arriba.")
+            else:
+                f1, f2, f3 = st.columns([1.4, 1.4, 1])
+                fb_cats = f1.multiselect("Filtrar por categoría", CATEGORIAS_BIT)
+                fb_txt = f2.text_input("Buscar", placeholder="Palabra o frase…")
+                fb_orden = f3.radio("Orden", ["Más nuevas", "Más viejas"], horizontal=True)
+                lista = [n for n in notas_bit
+                         if (not fb_cats or n.get("categoria") in fb_cats)
+                         and (not fb_txt.strip() or fb_txt.strip().lower() in
+                              f"{n.get('titulo', '')} {n.get('texto', '')}".lower())]
+                lista.sort(key=lambda n: (n.get("fecha", ""), n.get("creado", "")),
+                           reverse=fb_orden == "Más nuevas")
+                st.caption(f"{len(lista)} de {len(notas_bit)} notas")
+
+                for n in lista:
+                    try:
+                        f_txt = date.fromisoformat(n.get("fecha", "")).strftime("%d/%m/%Y")
+                    except ValueError:
+                        f_txt = n.get("fecha", "")
+                    resumen = n.get("titulo") or (n.get("texto", "")[:70] + ("…" if len(n.get("texto", "")) > 70 else ""))
+                    cab = f"{f_txt} · {n.get('categoria', '')} · {resumen}" + (f" · {n['animo']}" if n.get("animo") else "")
+                    with st.expander(cab):
+                        if n.get("texto"):
+                            st.markdown(n["texto"])
+                        with st.popover("✏️ Editar o borrar"):
+                            with st.form(f"edit_bit_{n['id']}"):
+                                e1, e2, e3 = st.columns(3)
+                                try:
+                                    fecha_ini = date.fromisoformat(n.get("fecha", ""))
+                                except ValueError:
+                                    fecha_ini = date.today()
+                                ed_fecha = e1.date_input("Fecha", value=fecha_ini, format="DD/MM/YYYY")
+                                cat_ini = n.get("categoria") if n.get("categoria") in CATEGORIAS_BIT else CATEGORIAS_BIT[-1]
+                                ed_cat = e2.selectbox("Categoría", CATEGORIAS_BIT, index=CATEGORIAS_BIT.index(cat_ini))
+                                an_ini = n.get("animo") if n.get("animo") in ANIMOS_BIT else ""
+                                ed_animo = e3.selectbox("Ánimo", ANIMOS_BIT, index=ANIMOS_BIT.index(an_ini),
+                                                        format_func=lambda x: x or "—")
+                                ed_titulo = st.text_input("Título", value=n.get("titulo", ""))
+                                ed_texto = st.text_area("Texto", value=n.get("texto", ""), height=160)
+                                ed_borrar = st.checkbox("Quiero borrar esta nota")
+                                b1, b2 = st.columns(2)
+                                ed_ok = b1.form_submit_button("💾 Guardar cambios", type="primary")
+                                ed_del = b2.form_submit_button("🗑️ Borrar")
+                            if ed_del and not ed_borrar:
+                                st.warning("Marcá «Quiero borrar esta nota» para confirmar.")
+                            elif ed_ok or ed_del:
+                                try:
+                                    if ed_del:
+                                        nuevas = [x for x in notas_bit if x.get("id") != n["id"]]
+                                    else:
+                                        nuevas = [({**x, "fecha": ed_fecha.isoformat(), "categoria": ed_cat,
+                                                    "animo": ed_animo, "titulo": ed_titulo.strip(),
+                                                    "texto": ed_texto.strip()} if x.get("id") == n["id"] else x)
+                                                  for x in notas_bit]
+                                    bitacora_guardar(nuevas)
+                                    st.session_state.msg_bit = "Nota borrada." if ed_del else "Cambios guardados."
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"No se pudo guardar: {e}")
+
+                csv_bit = pd.DataFrame(lista)[["fecha", "categoria", "animo", "titulo", "texto"]].to_csv(index=False).encode("utf-8")
+                st.download_button("📄 Descargar bitácora (CSV)", csv_bit, f"bitacora_{date.today():%Y%m%d}.csv", "text/csv")
+
+# ----------------------------------------------------------------------------
 # 7) EXPORTAR
 # ----------------------------------------------------------------------------
-with tabs[6]:
+with tabs[7]:
     st.subheader("Exportar resultados")
     if not hay_datos:
         st.info("No hay datos para exportar.")
