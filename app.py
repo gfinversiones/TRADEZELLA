@@ -772,11 +772,18 @@ with tabs[1]:
 .op-head {display:grid; grid-template-columns:1fr 1fr; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
 .op-head span {text-align:center;}
 .op-head span + span {border-left:1px solid #e5e7eb;}
-.st-key-tipo_box [data-testid="stRadio"], .st-key-tipo_box [data-testid="stRadio"] > div {width:100% !important;}
-.st-key-tipo_box [role="radiogroup"] {display:grid !important; grid-template-columns:repeat(4, 1fr) !important;
-    gap:0 !important; width:100% !important;}
-.st-key-tipo_box [role="radiogroup"] > * {margin:0 !important; justify-content:center;}
-.st-key-tipo_box [role="radiogroup"] > :nth-child(3) {border-left:1px solid #e5e7eb;}
+/* Selector Opciones/Futuros: 4 celdas iguales, así cada título queda centrado sobre su par */
+[data-testid='stColumn']:has(.op-head) [data-testid='stRadio'],
+[data-testid='stColumn']:has(.op-head) [data-testid='stRadio'] > div,
+[data-testid='column']:has(.op-head) [data-testid='stRadio'],
+[data-testid='column']:has(.op-head) [data-testid='stRadio'] > div {width:100% !important;}
+[data-testid='stColumn']:has(.op-head) div:has(> label[data-baseweb='radio']),
+[data-testid='column']:has(.op-head) div:has(> label[data-baseweb='radio']) {
+    display:grid !important; grid-template-columns:repeat(4, 1fr) !important; width:100% !important; gap:0 !important;}
+[data-testid='stColumn']:has(.op-head) label[data-baseweb='radio'],
+[data-testid='column']:has(.op-head) label[data-baseweb='radio'] {margin:0 !important; justify-content:center !important;}
+[data-testid='stColumn']:has(.op-head) label[data-baseweb='radio']:nth-of-type(3),
+[data-testid='column']:has(.op-head) label[data-baseweb='radio']:nth-of-type(3) {border-left:1px solid #e5e7eb;}
 </style>""", unsafe_allow_html=True)
 
     with st.form("nuevo_trade"):
