@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import calendar
 import hmac
+import io
 import os
 import re
+import uuid
 from datetime import date, datetime
 from math import pi
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from plotly.subplots import make_subplots
 
@@ -345,6 +348,74 @@ if APP_PASSWORD and not st.session_state.get("auth_ok"):
             st.error("Contraseña incorrecta.")
     st.stop()
 
+# ----------------------------------------------------------------------------
+# Charts: imágenes guardadas en Supabase Storage (bucket privado)
+# ----------------------------------------------------------------------------
+def _supabase_url() -> str | None:
+    url = _secret("supabase", "url", "SUPABASE_URL")
+    if url:
+        return url.rstrip("/")
+    # Si no está, lo deduzco del usuario de la base: postgres.<proyecto>@...pooler.supabase.com
+    mt = re.search(r"//postgres\.([a-z0-9]+)[:@]", _secret("db", "url", "DATABASE_URL") or "")
+    return f"https://{mt.group(1)}.supabase.co" if mt else None
+
+
+SB_URL = _supabase_url()
+SB_KEY = _secret("supabase", "key", "SUPABASE_KEY")
+SB_BUCKET = _secret("supabase", "bucket", "SUPABASE_BUCKET") or "charts"
+CHARTS_OK = bool(SB_URL and SB_KEY)
+
+
+def _sb_headers(extra: dict | None = None) -> dict:
+    h = {"apikey": SB_KEY}
+    if not SB_KEY.startswith("sb_"):  # claves viejas (JWT) también van en Authorization
+        h["Authorization"] = f"Bearer {SB_KEY}"
+    return {**h, **(extra or {})}
+
+
+def comprimir_imagen(data: bytes) -> bytes:
+    """Achica la captura (máx. 1920 px) y la pasa a WebP: de ~1-2 MB queda en ~100-300 KB."""
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    im = im.convert("RGB")
+    im.thumbnail((1920, 1920))
+    buf = io.BytesIO()
+    im.save(buf, "WEBP", quality=82, method=4)
+    return buf.getvalue()
+
+
+def subir_chart(data: bytes, fecha: str) -> str:
+    ruta = f"{fecha[:7]}/{uuid.uuid4().hex}.webp"
+    r = requests.post(f"{SB_URL}/storage/v1/object/{SB_BUCKET}/{ruta}", data=comprimir_imagen(data),
+                      headers=_sb_headers({"Content-Type": "image/webp", "x-upsert": "true"}), timeout=30)
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase respondió {r.status_code}: {r.text[:200]}")
+    return ruta
+
+
+@st.cache_data(ttl=3600, show_spinner=False, max_entries=300)
+def bajar_chart(ruta: str) -> bytes:
+    r = requests.get(f"{SB_URL}/storage/v1/object/{SB_BUCKET}/{ruta}", headers=_sb_headers(), timeout=30)
+    r.raise_for_status()
+    return r.content
+
+
+def mostrar_chart(ruta) -> None:
+    if not _txt(ruta):
+        st.caption("Sin chart.")
+        return
+    if not CHARTS_OK:
+        st.caption("Hay un chart guardado, pero falta configurar `[supabase]` en Secrets para verlo.")
+        return
+    try:
+        st.image(bajar_chart(_txt(ruta)))
+    except Exception as e:
+        st.caption(f"No pude cargar el chart: {e}")
+
+
+AVISO_CHARTS = ("Para guardar charts falta configurar Supabase Storage en *Settings → Secrets* "
+                "(sección `[supabase]`, clave `key`).")
+
 MULT_OPC = 100.0  # cada contrato de opciones = 100 acciones
 COMISION_CONTRATO = 0.65  # USD por contrato de opciones, se cobra al comprar y al vender
 COMISION_FUTURO = 0.65  # USD por contrato de futuros, por lado (comprar y vender). Ajustalo a tu broker.
@@ -370,6 +441,7 @@ def valor_punto(simbolo) -> float | None:
 
 TAG_SALIDA = re.compile(r"^\s*\[Salida (\d{1,2}:\d{2})\]\s*")
 TAG_FUT = re.compile(r"^\s*\[(Futuro|Long|Short)\]\s*", re.IGNORECASE)
+TAG_CHART = re.compile(r"^\s*\[Chart ([^\]\s]+)\]\s*")
 
 
 def _txt(v) -> str:
@@ -384,13 +456,18 @@ def _txt(v) -> str:
     return str(v).strip()
 
 
-def separar_notas(notas) -> tuple[str | None, bool, str | None]:
-    """La hora de salida y la marca de futuro se guardan al principio de las notas como
-    "[Salida HH:MM] [Futuro] texto…" (así no hace falta cambiar la base de datos).
-    Devuelve (hora_salida, es_futuro, notas_sin_etiquetas)."""
+def separar_notas(notas) -> tuple[str | None, bool, str | None, str | None]:
+    """La hora de salida, la marca de futuro y el chart se guardan al principio de las notas como
+    "[Salida HH:MM] [Futuro] [Chart ruta.webp] texto…" (así no hace falta cambiar la base de datos).
+    Devuelve (hora_salida, es_futuro, chart, notas_sin_etiquetas)."""
     txt = _txt(notas)
-    hs, fut = None, False
+    hs, fut, chart = None, False, None
     while True:
+        mt = TAG_CHART.match(txt)
+        if mt:
+            chart = mt.group(1)
+            txt = txt[mt.end():]
+            continue
         mt = TAG_SALIDA.match(txt)
         if mt:
             hs = mt.group(1).zfill(5)
@@ -402,16 +479,18 @@ def separar_notas(notas) -> tuple[str | None, bool, str | None]:
             txt = txt[mt.end():]
             continue
         break
-    return hs, fut, txt.strip() or None
+    return hs, fut, chart, txt.strip() or None
 
 
-def unir_notas(hora_salida, tipo, notas) -> str | None:
+def unir_notas(hora_salida, tipo, notas, chart=None) -> str | None:
     partes = []
     hs = _txt(hora_salida)
     if hs:
         partes.append(f"[Salida {hs}]")
     if _txt(tipo) in FUTUROS:
         partes.append("[Futuro]")
+    if _txt(chart):
+        partes.append(f"[Chart {_txt(chart)}]")
     nt = _txt(notas)
     if nt:
         partes.append(nt)
@@ -452,7 +531,8 @@ def aplicar_formula(d: pd.DataFrame) -> pd.DataFrame:
     sep = d["notas"].map(separar_notas)
     d["hora_salida"] = sep.map(lambda x: x[0])
     es_fut = sep.map(lambda x: x[1]).astype(bool)
-    d["notas_txt"] = sep.map(lambda x: x[2])
+    d["chart"] = sep.map(lambda x: x[2])
+    d["notas_txt"] = sep.map(lambda x: x[3])
     # Trades viejos sin la marca [Futuro]: Long/Short eran opciones (Call/Put)
     d.loc[~es_fut, "lado"] = d.loc[~es_fut, "lado"].replace({"Long": "Call", "Short": "Put"})
     d["instrumento"] = np.where(es_fut, "Futuros", "Opciones")
@@ -669,8 +749,10 @@ with tabs[1]:
 .st-key-tipo_box {gap: 0.3rem !important;}
 .op-head {display:grid; grid-template-columns:1fr 1fr; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
 .op-head span + span {padding-left:10px; border-left:1px solid #e5e7eb;}
-.st-key-f_tipo [role="radiogroup"] {display:grid !important; grid-template-columns:repeat(4, 1fr); gap:0 !important;}
-.st-key-f_tipo [role="radiogroup"] label:nth-child(3) {padding-left:10px; border-left:1px solid #e5e7eb;}
+.st-key-tipo_box [role="radiogroup"] {display:grid !important; grid-template-columns:repeat(4, 1fr) !important;
+    gap:0 !important; width:100%;}
+.st-key-tipo_box [role="radiogroup"] > * {margin:0 !important;}
+.st-key-tipo_box [role="radiogroup"] > :nth-child(3) {padding-left:10px; border-left:1px solid #e5e7eb;}
 </style>""", unsafe_allow_html=True)
 
     with st.form("nuevo_trade"):
@@ -694,6 +776,11 @@ with tabs[1]:
         c1, c2 = st.columns([1, 2])
         f_setup = c1.text_input("Setup / estrategia (opcional)")
         f_notas = c2.text_input("Notas (opcional)")
+        f_chart = st.file_uploader("📷 Chart del trade (opcional)", type=["png", "jpg", "jpeg", "webp"],
+                                   disabled=not CHARTS_OK,
+                                   help="Arrastrá la captura acá o tocá para elegirla. Se comprime sola antes de guardarse.")
+        if not CHARTS_OK:
+            st.caption(AVISO_CHARTS)
         enviado = st.form_submit_button("💾 Guardar trade", type="primary")
 
     if enviado:
@@ -707,6 +794,13 @@ with tabs[1]:
         else:
             sym = f_sym.strip().upper()
             bruto, f_cost, mult = pnl_trade(f_lado, sym, f_ent, f_sal, f_qty)
+            ruta_chart, error_chart = None, None
+            if f_chart is not None:
+                try:
+                    with st.spinner("Subiendo chart…"):
+                        ruta_chart = subir_chart(f_chart.getvalue(), f_fecha.strftime("%Y-%m-%d"))
+                except Exception as e:
+                    error_chart = str(e)
             t = {
                 "fecha": f_fecha.strftime("%Y-%m-%d"),
                 "hora": f_hora.strftime("%H:%M") if f_hora else None,
@@ -714,9 +808,14 @@ with tabs[1]:
                 "entrada": f_ent, "salida": f_sal, "cantidad": f_qty,
                 "multiplicador": mult, "costo": f_cost,
                 "setup": f_setup.strip() or None,
-                "notas": unir_notas(f_hora_sal.strftime("%H:%M") if f_hora_sal else None, f_lado, f_notas),
+                "notas": unir_notas(f_hora_sal.strftime("%H:%M") if f_hora_sal else None, f_lado, f_notas,
+                                    ruta_chart),
             }
             core.add_trade(t)
+            st.session_state.msg_chart = ruta_chart
+            if error_chart:
+                st.session_state.msg_err = (f"El trade se guardó, pero el chart no se pudo subir ({error_chart}). "
+                                            "Podés agregarlo después desde la pestaña 📋 Trades.")
             pnl = bruto - f_cost
             dur_txt = ""
             if f_hora and f_hora_sal:
@@ -728,6 +827,10 @@ with tabs[1]:
 
     if st.session_state.get("msg_ok"):
         st.success(st.session_state.pop("msg_ok"))
+        if st.session_state.get("msg_chart"):
+            mostrar_chart(st.session_state.pop("msg_chart"))
+    if st.session_state.get("msg_err"):
+        st.warning(st.session_state.pop("msg_err"))
 
     st.divider()
     st.subheader("Importar desde CSV o Excel")
@@ -785,6 +888,15 @@ with tabs[2]:
                                         "pnl_neto": "P&L neto", "setup": "Setup", "notas_txt": "Notas"})
         with cc2:
             st.plotly_chart(equity_fig(core.equity_curve(dd, 0, "trade"), 0, "trade", False, 260), key="day_eq")
+
+        st.markdown('<div class="panel-title">Trades del día con su chart</div>', unsafe_allow_html=True)
+        for _, tr in dd.sort_values(["hora", "id"], na_position="last").iterrows():
+            titulo = (f"{_txt(tr['hora']) or '--:--'} · {tr['simbolo']} {tr['lado']} · {money(tr['pnl_neto'], True)}"
+                      + ("  📷" if _txt(tr["chart"]) else ""))
+            with st.expander(titulo, expanded=bool(_txt(tr["chart"]))):
+                if _txt(tr["setup"]) or _txt(tr["notas_txt"]):
+                    st.caption(" · ".join(x for x in (_txt(tr["setup"]), _txt(tr["notas_txt"])) if x))
+                mostrar_chart(tr["chart"])
 
 # ----------------------------------------------------------------------------
 # 4) CURVA DE EQUITY
@@ -916,8 +1028,9 @@ with tabs[5]:
                 if malos:
                     raise ValueError(f"no conozco el valor del punto de {', '.join(sorted(set(malos)))} "
                                      f"(futuros reconocidos: {', '.join(VALOR_PUNTO)})")
-                guardar["notas"] = [unir_notas(hs, ld, nt) for hs, ld, nt in
-                                    zip(guardar["hora_salida"], guardar["lado"], guardar["notas"])]
+                chart_de = dict(zip(df["id"], df["chart"]))
+                guardar["notas"] = [unir_notas(hs, ld, nt, chart_de.get(i)) for i, hs, ld, nt in
+                                    zip(guardar["id"], guardar["hora_salida"], guardar["lado"], guardar["notas"])]
                 num = {c: pd.to_numeric(guardar[c], errors="coerce").fillna(0) for c in ("entrada", "salida", "cantidad")}
                 calc = [pnl_trade(ld, sy, e, x, c)
                         for ld, sy, e, x, c in zip(guardar["lado"], guardar["simbolo"], num["entrada"],
@@ -930,6 +1043,40 @@ with tabs[5]:
                 st.rerun()
             except Exception as e:
                 st.error(f"No se pudo guardar: {e}")
+
+        st.divider()
+        st.subheader("📷 Chart de un trade")
+        orden = df.sort_values(["dt", "hora", "id"], ascending=False)
+        etiquetas = {int(r.id): (f"{r.dt:%d/%m/%Y} {_txt(r.hora)} · {r.simbolo} {r.lado} · "
+                                 f"{money(r.pnl_neto, True)}{'  📷' if _txt(r.chart) else ''}")
+                     for r in orden.itertuples()}
+        tid = st.selectbox("Elegí el trade", list(etiquetas), format_func=etiquetas.get, key="chart_tid")
+        tr = df[df["id"] == tid].iloc[0]
+        v1, v2 = st.columns([2, 1])
+        with v1:
+            mostrar_chart(tr["chart"])
+        with v2:
+            if not CHARTS_OK:
+                st.info(AVISO_CHARTS)
+            else:
+                with st.form("form_chart", clear_on_submit=True):
+                    nuevo = st.file_uploader("Reemplazar chart" if _txt(tr["chart"]) else "Agregar chart",
+                                             type=["png", "jpg", "jpeg", "webp"])
+                    quitar = st.checkbox("Quitar el chart de este trade") if _txt(tr["chart"]) else False
+                    ok_chart = st.form_submit_button("💾 Guardar chart", type="primary")
+                if ok_chart and (nuevo is not None or quitar):
+                    try:
+                        ruta = None
+                        if nuevo is not None:
+                            with st.spinner("Subiendo chart…"):
+                                ruta = subir_chart(nuevo.getvalue(), pd.Timestamp(tr["dt"]).strftime("%Y-%m-%d"))
+                        fila = df.loc[df["id"] == tid, core.COLUMNS].copy()
+                        fila["fecha"] = pd.to_datetime(fila["fecha"]).dt.date
+                        fila["notas"] = unir_notas(tr["hora_salida"], tr["lado"], tr["notas_txt"], ruta)
+                        core.save_edits([tid], fila)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"No se pudo guardar el chart: {e}")
 
 # ----------------------------------------------------------------------------
 # 7) EXPORTAR
