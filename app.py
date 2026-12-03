@@ -790,10 +790,9 @@ Si es positiva, el sistema tiene ventaja. Los trades en break-even cuentan en el
 # 2) CARGAR TRADES
 # ----------------------------------------------------------------------------
 with tabs[1]:
-    st.subheader("Cargar una orden")
+    st.subheader("Cargar trades del día")
 
-    if "f_sym" not in st.session_state:
-        st.session_state.f_sym = ""
+    ss = st.session_state
     st.caption("**Opciones (Call/Put):** P&L = (salida − entrada) × 100 × contratos − comisiones "
                "(USD 0,65 por contrato al comprar + USD 0,65 al vender). "
                "**Futuros:** Long = (salida − entrada) × valor del punto × contratos − comisiones; "
@@ -803,112 +802,204 @@ with tabs[1]:
 <style>
 .op-title {text-align:center; font-size:14px; color:rgb(49,51,63); line-height:1.6;}
 .op-title.sep {border-left:1px solid #e5e7eb;}
+.pos-title {font-weight:700; font-size:1.0rem; color:#1f1f1f; padding-top:6px;}
 /* Centra cada grupo de botones debajo de su título */
-.st-key-f_opc, .st-key-f_fut {display:flex !important; justify-content:center !important;}
+[class*="st-key-f_opc_"], [class*="st-key-f_fut_"] {display:flex !important; justify-content:center !important;}
 [data-testid='stColumn']:has(> div .op-title) [data-testid='stRadio'],
 [data-testid='column']:has(> div .op-title) [data-testid='stRadio'] {width:fit-content !important; margin:0 auto !important;}
 </style>""", unsafe_allow_html=True)
 
-    # Opciones y Futuros son dos grupos, pero solo puede quedar marcado uno de los cuatro botones:
-    # al elegir en un grupo, el otro se desmarca.
-    if "f_opc" not in st.session_state:
-        st.session_state.f_opc, st.session_state.f_fut = "Call", None
-    st.session_state.setdefault("chart_k", 0)
+    # Cada posición del día es un bloque con sus propios campos (claves f_<campo>_<id>).
+    # La fecha es una sola y vale para todas las posiciones.
+    CAMPOS_POS = ("f_hora", "f_hora_sal", "f_sym", "f_opc", "f_fut", "f_ent", "f_sal", "f_qty",
+                  "f_setup", "f_notas", "f_chart")
 
-    def _elige_opc():
-        if st.session_state.f_opc is not None:
-            st.session_state.f_fut = None
+    def _nueva_pos(copiar_de: int | None = None) -> int:
+        """Crea un bloque nuevo. Si se indica otro bloque, copia símbolo, tipo, contratos y setup."""
+        pid = ss.pos_next
+        ss.pos_next += 1
+        if copiar_de is not None:
+            for c in ("f_sym", "f_opc", "f_fut", "f_qty", "f_setup"):
+                if f"{c}_{copiar_de}" in ss:
+                    ss[f"{c}_{pid}"] = ss[f"{c}_{copiar_de}"]
+        if not ss.get(f"f_opc_{pid}") and not ss.get(f"f_fut_{pid}"):
+            ss[f"f_opc_{pid}"] = "Call"
+        ss.setdefault(f"f_opc_{pid}", None)
+        ss.setdefault(f"f_fut_{pid}", None)
+        ss.setdefault(f"f_ent_{pid}", 0.0)
+        ss.setdefault(f"f_sal_{pid}", 0.0)
+        ss.setdefault(f"f_qty_{pid}", 1.0)
+        return pid
 
-    def _elige_fut():
-        if st.session_state.f_fut is not None:
-            st.session_state.f_opc = None
+    def _limpiar_pos(pid: int) -> None:
+        for c in CAMPOS_POS:
+            try:
+                del ss[f"{c}_{pid}"]
+            except Exception:
+                pass
+
+    def _agregar_pos():
+        ss.pos_ids.append(_nueva_pos(copiar_de=ss.pos_ids[-1]))
+
+    def _quitar_pos(pid: int):
+        if pid in ss.pos_ids and len(ss.pos_ids) > 1:
+            ss.pos_ids.remove(pid)
+            _limpiar_pos(pid)
+
+    # Opciones y Futuros son dos grupos, pero en cada posición solo puede quedar marcado uno
+    # de los cuatro botones: al elegir en un grupo, el otro se desmarca.
+    def _elige_opc(pid: int):
+        if ss.get(f"f_opc_{pid}") is not None:
+            ss[f"f_fut_{pid}"] = None
+
+    def _elige_fut(pid: int):
+        if ss.get(f"f_fut_{pid}") is not None:
+            ss[f"f_opc_{pid}"] = None
+
+    if "pos_ids" not in ss:
+        ss.pos_next = 0
+        ss.pos_ids = [_nueva_pos()]
 
     with st.container(border=True):
-        a1, a2, a2b, a3, a4 = st.columns([1.1, 1, 1, 1, 1.8])
-        f_fecha = a1.date_input("Fecha", value=date.today(), format="DD/MM/YYYY")
-        f_hora_txt = a2.text_input("Hora de entrada", placeholder="HH:MM:SS", help="Ej.: 11:02:35 (los segundos son opcionales)")
-        f_hora_sal_txt = a2b.text_input("Hora de salida", placeholder="HH:MM:SS", help="Ej.: 11:09:10 (los segundos son opcionales)")
-        f_sym = a3.text_input("Símbolo", key="f_sym", placeholder="QQQ, SPY, MNQ…")
-        with a4:
-            o1, o2 = st.columns(2, gap="small")
-            with o1:
-                st.markdown('<div class="op-title">Opciones</div>', unsafe_allow_html=True)
-                st.radio("Opciones", OPCIONES, horizontal=True, key="f_opc", on_change=_elige_opc,
-                         label_visibility="collapsed")
-            with o2:
-                st.markdown('<div class="op-title sep">Futuros</div>', unsafe_allow_html=True)
-                st.radio("Futuros", FUTUROS, index=None, horizontal=True, key="f_fut", on_change=_elige_fut,
-                         label_visibility="collapsed")
-        f_lado = st.session_state.f_opc or st.session_state.f_fut or "Call"
+        fc, _ = st.columns([1.1, 4.8])
+        f_fecha = fc.date_input("Fecha", value=date.today(), format="DD/MM/YYYY", key="f_fecha")
+        st.caption("Agregá una posición por cada entrada que hiciste en el día (por ejemplo, 2 contratos a las "
+                   "10:02 y otros 2 a las 10:03). Cada posición se guarda como un trade aparte con esta fecha.")
 
-        b1, b2, b3 = st.columns(3)
-        f_ent = b1.number_input("Precio de entrada", min_value=0.0, value=0.0, step=0.25, format="%.4f")
-        f_sal = b2.number_input("Precio de salida", min_value=0.0, value=0.0, step=0.25, format="%.4f")
-        f_qty = b3.number_input("Cantidad de contratos", min_value=0.0, value=1.0, step=1.0)
+    posiciones = []
+    varias = len(ss.pos_ids) > 1
+    for n, pid in enumerate(ss.pos_ids, 1):
+        with st.container(border=True):
+            if varias:
+                t1, t2 = st.columns([6, 1])
+                t1.markdown(f'<div class="pos-title">Posición {n}</div>', unsafe_allow_html=True)
+                t2.button("🗑️ Quitar", key=f"quitar_{pid}", on_click=_quitar_pos, args=(pid,),
+                          help="Sacar esta posición del formulario")
 
-        c1, c2 = st.columns([1, 2])
-        f_setup = c1.text_input("Setup / estrategia (opcional)")
-        f_notas = c2.text_input("Notas (opcional)")
-        f_chart = st.file_uploader("📷 Chart del trade (opcional)", type=["png", "jpg", "jpeg", "webp"],
-                                   disabled=not CHARTS_OK, key=f"f_chart_{st.session_state.chart_k}",
-                                   help="Arrastrá la captura acá o tocá para elegirla. Se comprime sola antes de guardarse.")
-        if not CHARTS_OK:
-            st.caption(AVISO_CHARTS)
-        enviado = st.button("💾 Guardar trade", type="primary", key="btn_guardar")
+            a2, a2b, a3, a4 = st.columns([1, 1, 1, 1.8])
+            hora_txt = a2.text_input("Hora de entrada", key=f"f_hora_{pid}", placeholder="HH:MM:SS",
+                                     help="Ej.: 11:02:35 (los segundos son opcionales)")
+            hora_sal_txt = a2b.text_input("Hora de salida", key=f"f_hora_sal_{pid}", placeholder="HH:MM:SS",
+                                          help="Ej.: 11:09:10 (los segundos son opcionales)")
+            sym = a3.text_input("Símbolo", key=f"f_sym_{pid}", placeholder="QQQ, SPY, MNQ…")
+            with a4:
+                o1, o2 = st.columns(2, gap="small")
+                with o1:
+                    st.markdown('<div class="op-title">Opciones</div>', unsafe_allow_html=True)
+                    st.radio("Opciones", OPCIONES, horizontal=True, key=f"f_opc_{pid}", on_change=_elige_opc,
+                             args=(pid,), label_visibility="collapsed")
+                with o2:
+                    st.markdown('<div class="op-title sep">Futuros</div>', unsafe_allow_html=True)
+                    st.radio("Futuros", FUTUROS, index=None, horizontal=True, key=f"f_fut_{pid}",
+                             on_change=_elige_fut, args=(pid,), label_visibility="collapsed")
+            lado = ss.get(f"f_opc_{pid}") or ss.get(f"f_fut_{pid}") or "Call"
+
+            b1, b2, b3 = st.columns(3)
+            ent = b1.number_input("Precio de entrada", min_value=0.0, step=0.25, format="%.4f", key=f"f_ent_{pid}")
+            sal = b2.number_input("Precio de salida", min_value=0.0, step=0.25, format="%.4f", key=f"f_sal_{pid}")
+            qty = b3.number_input("Cantidad de contratos", min_value=0.0, step=1.0, key=f"f_qty_{pid}")
+
+            c1, c2 = st.columns([1, 2])
+            setup = c1.text_input("Setup / estrategia (opcional)", key=f"f_setup_{pid}")
+            notas = c2.text_input("Notas (opcional)", key=f"f_notas_{pid}")
+            chart = st.file_uploader("📷 Chart de esta posición (opcional)", type=["png", "jpg", "jpeg", "webp"],
+                                     disabled=not CHARTS_OK, key=f"f_chart_{pid}",
+                                     help="Arrastrá la captura acá o tocá para elegirla. Se comprime sola antes de guardarse.")
+            posiciones.append({"n": n, "hora_txt": hora_txt, "hora_sal_txt": hora_sal_txt, "sym": sym,
+                               "lado": lado, "ent": ent, "sal": sal, "qty": qty, "setup": setup,
+                               "notas": notas, "chart": chart})
+
+    if not CHARTS_OK:
+        st.caption(AVISO_CHARTS)
+    bA, bB, _ = st.columns([1.3, 1.5, 4])
+    bA.button("➕ Agregar posición", key="btn_agregar_pos", on_click=_agregar_pos,
+              help="Suma otra entrada en el mismo día (copia símbolo, tipo, contratos y setup de la última)")
+    enviado = bB.button("💾 Guardar trades" if varias else "💾 Guardar trade", type="primary", key="btn_guardar")
 
     if enviado:
-        f_hora, ok_h1 = parse_hora(f_hora_txt)
-        f_hora_sal, ok_h2 = parse_hora(f_hora_sal_txt)
-        if not (ok_h1 and ok_h2):
-            st.error("La hora tiene que tener el formato HH:MM:SS (por ejemplo 11:02:35) o HH:MM.")
-        elif not f_sym.strip():
-            st.error("Falta el símbolo.")
-        elif f_ent <= 0 or f_sal <= 0 or f_qty <= 0:
-            st.error("Entrada, salida y cantidad tienen que ser mayores a 0.")
-        elif f_lado in FUTUROS and valor_punto(f_sym) is None:
-            st.error(f"No conozco el valor del punto de {f_sym.strip().upper()}. Futuros reconocidos: "
-                     f"{', '.join(VALOR_PUNTO)}. Para agregar otro, sumalo a VALOR_PUNTO en app.py.")
-        else:
-            sym = f_sym.strip().upper()
-            bruto, f_cost, mult = pnl_trade(f_lado, sym, f_ent, f_sal, f_qty)
-            ruta_chart, error_chart = None, None
-            if f_chart is not None:
-                try:
-                    with st.spinner("Subiendo chart…"):
-                        ruta_chart = subir_chart(f_chart.getvalue(), f_fecha.strftime("%Y-%m-%d"))
-                except Exception as e:
-                    error_chart = str(e)
-            t = {
-                "fecha": f_fecha.strftime("%Y-%m-%d"),
-                "hora": f_hora,
-                "simbolo": sym, "lado": f_lado,
-                "entrada": f_ent, "salida": f_sal, "cantidad": f_qty,
-                "multiplicador": mult, "costo": f_cost,
-                "setup": f_setup.strip() or None,
-                "notas": unir_notas(f_hora_sal, f_lado, f_notas,
-                                    ruta_chart),
-            }
-            core.add_trade(t)
-            st.session_state.chart_k += 1  # vacía el campo del chart para el próximo trade
-            st.session_state.msg_chart = ruta_chart
-            if error_chart:
-                st.session_state.msg_err = (f"El trade se guardó, pero el chart no se pudo subir ({error_chart}). "
-                                            "Podés agregarlo después desde la pestaña 📋 Trades.")
-            pnl = bruto - f_cost
-            dur_txt = ""
-            if f_hora and f_hora_sal:
-                dur_txt = fmt_duracion(_minutos(f_hora_sal) - _minutos(f_hora))
-                dur_txt = f" · duración {dur_txt}" if dur_txt else ""
-            st.session_state.msg_ok = (f"Trade guardado: {t['simbolo']} {f_lado} — P&L neto **{money(pnl)}** "
-                                       f"(comisiones {money(f_cost)}){dur_txt}")
-            st.rerun()
+        errores, listos = [], []
+        for p in posiciones:
+            pref = f"Posición {p['n']}: " if varias else ""
+            h_ent, ok_h1 = parse_hora(p["hora_txt"])
+            h_sal, ok_h2 = parse_hora(p["hora_sal_txt"])
+            sym = p["sym"].strip().upper()
+            if not (ok_h1 and ok_h2):
+                errores.append(pref + "la hora tiene que tener el formato HH:MM:SS (por ejemplo 11:02:35) o HH:MM.")
+            elif not sym:
+                errores.append(pref + "falta el símbolo.")
+            elif p["ent"] <= 0 or p["sal"] <= 0 or p["qty"] <= 0:
+                errores.append(pref + "entrada, salida y cantidad tienen que ser mayores a 0.")
+            elif p["lado"] in FUTUROS and valor_punto(sym) is None:
+                errores.append(pref + f"no conozco el valor del punto de {sym}. Futuros reconocidos: "
+                               f"{', '.join(VALOR_PUNTO)}. Para agregar otro, sumalo a VALOR_PUNTO en app.py.")
+            else:
+                listos.append({**p, "hora": h_ent, "hora_sal": h_sal, "sym": sym})
 
-    if st.session_state.get("msg_ok"):
-        st.success(st.session_state.pop("msg_ok"))
-        if st.session_state.get("msg_chart"):
-            mostrar_chart(st.session_state.pop("msg_chart"))
-    if st.session_state.get("msg_err"):
-        st.warning(st.session_state.pop("msg_err"))
+        if errores:
+            for e in errores:
+                st.error(e)
+        else:
+            fecha_txt = f_fecha.strftime("%Y-%m-%d")
+            lineas, avisos, rutas, total, guardados = [], [], [], 0.0, 0
+            try:
+                for p in listos:
+                    bruto, cost, mult = pnl_trade(p["lado"], p["sym"], p["ent"], p["sal"], p["qty"])
+                    ruta_chart = None
+                    if p["chart"] is not None:
+                        try:
+                            with st.spinner(f"Subiendo chart de la posición {p['n']}…"):
+                                ruta_chart = subir_chart(p["chart"].getvalue(), fecha_txt)
+                        except Exception as e:
+                            avisos.append(f"Posición {p['n']}: el chart no se pudo subir ({e}).")
+                    core.add_trade({
+                        "fecha": fecha_txt,
+                        "hora": p["hora"],
+                        "simbolo": p["sym"], "lado": p["lado"],
+                        "entrada": p["ent"], "salida": p["sal"], "cantidad": p["qty"],
+                        "multiplicador": mult, "costo": cost,
+                        "setup": p["setup"].strip() or None,
+                        "notas": unir_notas(p["hora_sal"], p["lado"], p["notas"], ruta_chart),
+                    })
+                    guardados += 1
+                    pnl = bruto - cost
+                    total += pnl
+                    dur_txt = ""
+                    if p["hora"] and p["hora_sal"]:
+                        dur_txt = fmt_duracion(_minutos(p["hora_sal"]) - _minutos(p["hora"]))
+                        dur_txt = f" · duración {dur_txt}" if dur_txt else ""
+                    hora_txt = f"{p['hora'][:5]} · " if p["hora"] else ""
+                    lineas.append(f"{hora_txt}{p['sym']} {p['lado']} × {p['qty']:g} — P&L neto **{money(pnl)}** "
+                                  f"(comisiones {money(cost)}){dur_txt}")
+                    if ruta_chart:
+                        rutas.append(ruta_chart)
+            except Exception as e:
+                st.error(f"Se guardaron {guardados} de {len(listos)} posiciones y después falló la base de datos: {e}. "
+                         "Revisá la pestaña 📋 Trades antes de volver a guardar, para no duplicar.")
+            else:
+                # Formulario limpio: queda una sola posición con el símbolo, tipo, contratos y setup de la última.
+                viejos = list(ss.pos_ids)
+                nuevo = _nueva_pos(copiar_de=viejos[-1])
+                for pid in viejos:
+                    _limpiar_pos(pid)
+                ss.pos_ids = [nuevo]
+                if len(lineas) == 1:
+                    ss.msg_ok = "Trade guardado: " + lineas[0]
+                else:
+                    ss.msg_ok = (f"Se guardaron **{len(lineas)} trades** del {f_fecha:%d/%m/%Y} — "
+                                 f"P&L neto total **{money(total)}**\n\n" + "\n".join(f"- {x}" for x in lineas))
+                ss.msg_chart = rutas
+                if avisos:
+                    ss.msg_err = (" ".join(avisos) + " Los trades se guardaron igual; podés agregar el chart "
+                                  "después desde la pestaña 📋 Trades.")
+                st.rerun()
+
+    if ss.get("msg_ok"):
+        st.success(ss.pop("msg_ok"))
+        rutas_ok = ss.pop("msg_chart", None) or []
+        for ruta in ([rutas_ok] if isinstance(rutas_ok, str) else rutas_ok):
+            mostrar_chart(ruta)
+    if ss.get("msg_err"):
+        st.warning(ss.pop("msg_err"))
 
     st.divider()
     st.subheader("Importar desde CSV o Excel")
